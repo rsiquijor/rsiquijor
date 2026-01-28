@@ -1,0 +1,136 @@
+---
+# Runbook: Quarantine Node
+# Category: Remediation
+# Requires Approval: Yes
+
+name: quarantine-node
+description: |
+  Cordons and drains a Kubernetes node to remove it from scheduling
+  and safely migrate workloads to other nodes.
+
+category: remediation
+version: 1
+requires_approval: true
+dry_run_enabled: true
+rollback_enabled: true
+timeout_seconds: 600
+
+parameters:
+  node:
+    type: string
+    required: true
+    description: Node name to quarantine
+  reason:
+    type: string
+    required: false
+    default: "Automated quarantine"
+    description: Reason for quarantine
+  grace_period:
+    type: integer
+    required: false
+    default: 60
+    description: Grace period for pod termination (seconds)
+  force:
+    type: boolean
+    required: false
+    default: false
+    description: Force drain even if there are pods not managed by controllers
+
+triggers:
+  - type: alert
+    condition: "alert.name == 'NodeNotReady' || alert.name == 'KernelPanic'"
+  - type: manual
+
+prechecks:
+  - name: verify_node_exists
+    command: kubectl get node {{ node }}
+    expected_exit_code: 0
+
+  - name: get_node_status
+    command: |
+      kubectl get node {{ node }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+    save_output: node_ready_status
+
+  - name: count_pods_on_node
+    command: |
+      kubectl get pods --all-namespaces --field-selector spec.nodeName={{ node }} --no-headers | wc -l
+    save_output: pod_count
+
+  - name: check_cluster_capacity
+    command: |
+      kubectl get nodes --no-headers | grep -v {{ node }} | grep -c Ready
+    save_output: other_ready_nodes
+
+steps:
+  - name: add_taint
+    description: Add quarantine taint to prevent new scheduling
+    command: |
+      kubectl taint nodes {{ node }} quarantine=true:NoSchedule --overwrite
+
+  - name: cordon_node
+    description: Mark node as unschedulable
+    command: kubectl cordon {{ node }}
+
+  - name: drain_node
+    description: Drain pods from the node
+    command: |
+      kubectl drain {{ node }} \
+        --ignore-daemonsets \
+        --delete-emptydir-data \
+        --grace-period={{ grace_period }} \
+        {% if force %}--force{% endif %} \
+        --timeout=300s
+    timeout: 330
+
+  - name: label_node
+    description: Add quarantine label for tracking
+    command: |
+      kubectl label nodes {{ node }} \
+        quarantine-reason="{{ reason }}" \
+        quarantine-time="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --overwrite
+
+  - name: verify_pods_migrated
+    description: Verify all pods have been migrated
+    command: |
+      pods=$(kubectl get pods --all-namespaces --field-selector spec.nodeName={{ node }} --no-headers 2>/dev/null | wc -l)
+      echo "Remaining pods on node: $pods"
+
+postchecks:
+  - name: verify_node_cordoned
+    command: |
+      kubectl get node {{ node }} -o jsonpath='{.spec.unschedulable}'
+    expected_output: "true"
+
+  - name: verify_no_pods
+    command: |
+      kubectl get pods --all-namespaces --field-selector spec.nodeName={{ node }} --no-headers | \
+        grep -v "^kube-system" | wc -l
+    expected_output: "0"
+
+rollback:
+  - name: uncordon_node
+    description: Make node schedulable again
+    command: kubectl uncordon {{ node }}
+
+  - name: remove_taint
+    description: Remove quarantine taint
+    command: kubectl taint nodes {{ node }} quarantine:NoSchedule-
+
+  - name: remove_labels
+    description: Remove quarantine labels
+    command: |
+      kubectl label nodes {{ node }} quarantine-reason- quarantine-time-
+
+notifications:
+  on_start:
+    - channel: slack
+      message: "Quarantining node {{ node }}: {{ reason }}"
+    - channel: pagerduty
+      message: "Node quarantine initiated: {{ node }}"
+  on_success:
+    - channel: slack
+      message: "Node {{ node }} successfully quarantined. {{ pod_count }} pods migrated."
+  on_failure:
+    - channel: pagerduty
+      message: "CRITICAL: Node quarantine failed for {{ node }}"

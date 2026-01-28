@@ -1,0 +1,237 @@
+# AIOpsGPT Helm Chart Values
+# Default values for aiopsgpt deployment
+
+# Global settings
+global:
+  environment: production
+  imagePullSecrets: []
+
+# Frontend configuration
+frontend:
+  enabled: true
+  replicaCount: 3
+
+  image:
+    repository: aiopsgpt/frontend
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 3000
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+
+  env:
+    NEXT_PUBLIC_API_URL: "http://backend:8000"
+
+# Backend API configuration
+backend:
+  enabled: true
+  replicaCount: 3
+
+  image:
+    repository: aiopsgpt/backend
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 8000
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+
+  env:
+    ENVIRONMENT: "production"
+    DEBUG: "false"
+
+# Worker configuration (for async tasks)
+worker:
+  enabled: true
+  replicaCount: 2
+
+  image:
+    repository: aiopsgpt/backend
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+  command: ["celery", "-A", "app.worker", "worker"]
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 80
+
+# Ingress configuration
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+  hosts:
+    - host: aiopsgpt.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+          service: frontend
+          port: 3000
+        - path: /api
+          pathType: Prefix
+          service: backend
+          port: 8000
+  tls:
+    - secretName: aiopsgpt-tls
+      hosts:
+        - aiopsgpt.example.com
+
+# PostgreSQL (subchart)
+postgresql:
+  enabled: true
+  auth:
+    username: aiopsgpt
+    password: ""  # Set via secrets
+    database: aiopsgpt
+  primary:
+    persistence:
+      size: 50Gi
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 4Gi
+
+# Redis (subchart)
+redis:
+  enabled: true
+  auth:
+    enabled: true
+    password: ""  # Set via secrets
+  master:
+    persistence:
+      size: 10Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+
+# Kafka (subchart)
+kafka:
+  enabled: true
+  replicaCount: 3
+  persistence:
+    size: 50Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+
+# ClickHouse configuration
+clickhouse:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: clickhouse/clickhouse-server
+    tag: "24.1"
+  persistence:
+    size: 100Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 4000m
+      memory: 8Gi
+
+# Secrets configuration
+secrets:
+  # External secrets operator or sealed-secrets
+  provider: external-secrets
+  secretStore: aws-secrets-manager
+
+# Service Account
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# Pod Security
+podSecurityContext:
+  fsGroup: 1000
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+
+# Node selection
+nodeSelector: {}
+
+tolerations: []
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aiopsgpt
+          topologyKey: kubernetes.io/hostname
+
+# Monitoring
+monitoring:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+  prometheusRule:
+    enabled: true
+
+# Observability
+opentelemetry:
+  enabled: true
+  endpoint: "otel-collector:4317"
