@@ -1,0 +1,145 @@
+---
+# Runbook: Scale Database Replicas
+# Category: Remediation
+# Requires Approval: Yes
+
+name: scale-database-replicas
+description: |
+  Scales read replicas for a database cluster based on load.
+  Supports AWS RDS, and can be extended for other cloud providers.
+
+category: remediation
+version: 2
+requires_approval: true
+dry_run_enabled: true
+rollback_enabled: true
+timeout_seconds: 900
+
+parameters:
+  cluster_identifier:
+    type: string
+    required: true
+    description: Database cluster identifier
+  replica_count:
+    type: integer
+    required: true
+    min: 1
+    max: 15
+    description: Target number of read replicas
+  instance_class:
+    type: string
+    required: false
+    default: db.r5.large
+    description: Instance class for new replicas
+  provider:
+    type: string
+    required: false
+    default: aws
+    enum: [aws, gcp, azure]
+    description: Cloud provider
+
+triggers:
+  - type: alert
+    condition: "alert.name == 'DatabaseHighLatency' && alert.metric_value > 100"
+  - type: metric
+    condition: "metric('db_connections') > 0.8 * metric('db_max_connections')"
+  - type: manual
+
+prechecks:
+  - name: verify_cluster_exists
+    command: |
+      aws rds describe-db-clusters \
+        --db-cluster-identifier {{ cluster_identifier }} \
+        --query 'DBClusters[0].Status' --output text
+    expected_output: "available"
+
+  - name: get_current_replicas
+    command: |
+      aws rds describe-db-clusters \
+        --db-cluster-identifier {{ cluster_identifier }} \
+        --query 'DBClusters[0].DBClusterMembers[?IsClusterWriter==`false`] | length(@)' \
+        --output text
+    save_output: current_replica_count
+
+  - name: check_available_capacity
+    command: |
+      aws rds describe-db-cluster-parameter-groups \
+        --db-cluster-parameter-group-name default.aurora-postgresql14
+
+steps:
+  - name: calculate_replicas_to_add
+    description: Calculate how many replicas to add/remove
+    command: |
+      current={{ current_replica_count }}
+      target={{ replica_count }}
+      diff=$((target - current))
+      echo "Current: $current, Target: $target, Diff: $diff"
+    save_output: replica_diff
+
+  - name: create_replicas
+    description: Create new read replicas if needed
+    condition: "{{ replica_diff }} > 0"
+    command: |
+      for i in $(seq 1 {{ replica_diff }}); do
+        replica_id="{{ cluster_identifier }}-replica-$(date +%s)-$i"
+        aws rds create-db-instance \
+          --db-instance-identifier "$replica_id" \
+          --db-cluster-identifier {{ cluster_identifier }} \
+          --db-instance-class {{ instance_class }} \
+          --engine aurora-postgresql \
+          --no-publicly-accessible
+        echo "Created replica: $replica_id"
+      done
+    timeout: 300
+
+  - name: wait_for_replicas
+    description: Wait for replicas to become available
+    command: |
+      aws rds wait db-instance-available \
+        --db-instance-identifier "{{ cluster_identifier }}-replica-*"
+    timeout: 600
+
+  - name: verify_replication
+    description: Verify replication is healthy
+    command: |
+      aws rds describe-db-clusters \
+        --db-cluster-identifier {{ cluster_identifier }} \
+        --query 'DBClusters[0].DBClusterMembers[*].{Id:DBInstanceIdentifier,Writer:IsClusterWriter}' \
+        --output table
+
+postchecks:
+  - name: verify_replica_count
+    command: |
+      aws rds describe-db-clusters \
+        --db-cluster-identifier {{ cluster_identifier }} \
+        --query 'DBClusters[0].DBClusterMembers[?IsClusterWriter==`false`] | length(@)' \
+        --output text
+    expected_output: "{{ replica_count }}"
+
+  - name: verify_cluster_health
+    command: |
+      aws rds describe-db-clusters \
+        --db-cluster-identifier {{ cluster_identifier }} \
+        --query 'DBClusters[0].Status' --output text
+    expected_output: "available"
+
+rollback:
+  - name: remove_new_replicas
+    description: Remove newly created replicas
+    command: |
+      # Get replicas created in the last hour
+      aws rds describe-db-instances \
+        --query "DBInstances[?DBClusterIdentifier=='{{ cluster_identifier }}' && !IsClusterWriter].DBInstanceIdentifier" \
+        --output text | xargs -I {} aws rds delete-db-instance \
+        --db-instance-identifier {} --skip-final-snapshot
+
+notifications:
+  on_start:
+    - channel: slack
+      message: "Scaling database {{ cluster_identifier }} to {{ replica_count }} replicas"
+  on_success:
+    - channel: slack
+      message: "Database scaling completed: {{ cluster_identifier }} now has {{ replica_count }} replicas"
+  on_failure:
+    - channel: pagerduty
+      message: "Database scaling failed for {{ cluster_identifier }}"

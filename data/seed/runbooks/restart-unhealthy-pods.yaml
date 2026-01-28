@@ -1,0 +1,117 @@
+---
+# Runbook: Restart Unhealthy Pods
+# Category: Remediation
+# Requires Approval: Yes
+
+name: restart-unhealthy-pods
+description: |
+  Restarts pods that are in an unhealthy state (CrashLoopBackOff, Error, etc.)
+  within a specified namespace. Includes pre-checks and optional rollback.
+
+category: remediation
+version: 1
+requires_approval: true
+dry_run_enabled: true
+rollback_enabled: true
+timeout_seconds: 300
+
+parameters:
+  namespace:
+    type: string
+    required: true
+    description: Kubernetes namespace
+  label_selector:
+    type: string
+    required: false
+    description: Label selector to filter pods (e.g., app=checkout)
+  max_pods:
+    type: integer
+    required: false
+    default: 10
+    description: Maximum number of pods to restart
+
+triggers:
+  - type: alert
+    condition: "alert.name == 'PodCrashLooping' && alert.severity >= 'warning'"
+  - type: manual
+
+prechecks:
+  - name: verify_namespace_exists
+    command: kubectl get namespace {{ namespace }}
+    expected_exit_code: 0
+
+  - name: count_affected_pods
+    command: |
+      kubectl get pods -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        --field-selector=status.phase!=Running \
+        --no-headers | wc -l
+    save_output: affected_pod_count
+
+  - name: check_replica_availability
+    command: |
+      kubectl get deployments -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        -o jsonpath='{range .items[*]}{.metadata.name}:{.status.availableReplicas}/{.status.replicas}{"\n"}{end}'
+    save_output: replica_status
+
+steps:
+  - name: identify_unhealthy_pods
+    description: List all unhealthy pods
+    command: |
+      kubectl get pods -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        --field-selector=status.phase!=Running \
+        -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,RESTARTS:.status.containerStatuses[0].restartCount
+    save_output: unhealthy_pods
+
+  - name: delete_unhealthy_pods
+    description: Delete unhealthy pods (they will be recreated by the controller)
+    command: |
+      kubectl get pods -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        --field-selector=status.phase!=Running \
+        -o name | head -n {{ max_pods }} | xargs -r kubectl delete -n {{ namespace }}
+    timeout: 60
+
+  - name: wait_for_pods
+    description: Wait for new pods to become ready
+    command: |
+      kubectl wait --for=condition=ready pod \
+        -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        --timeout=120s
+    timeout: 150
+
+  - name: verify_health
+    description: Verify pod health after restart
+    command: |
+      kubectl get pods -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,READY:.status.containerStatuses[0].ready
+
+postchecks:
+  - name: verify_all_running
+    command: |
+      kubectl get pods -n {{ namespace }} \
+        {% if label_selector %}-l {{ label_selector }}{% endif %} \
+        --field-selector=status.phase!=Running \
+        --no-headers | wc -l
+    expected_output: "0"
+
+rollback:
+  - name: notify_failure
+    description: Send notification about failed restart
+    command: |
+      echo "Pod restart failed in namespace {{ namespace }}. Manual intervention required."
+
+notifications:
+  on_start:
+    - channel: slack
+      message: "Starting pod restart runbook in namespace {{ namespace }}"
+  on_success:
+    - channel: slack
+      message: "Successfully restarted unhealthy pods in {{ namespace }}"
+  on_failure:
+    - channel: pagerduty
+      message: "Pod restart runbook failed in {{ namespace }} - manual intervention required"

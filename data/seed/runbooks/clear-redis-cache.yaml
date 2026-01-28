@@ -1,0 +1,77 @@
+---
+# Runbook: Clear Redis Cache
+# Category: Maintenance
+# Requires Approval: No (non-destructive)
+
+name: clear-redis-cache
+description: |
+  Clears Redis cache entries matching a specific pattern.
+  Safe operation that doesn't affect persistent data.
+
+category: maintenance
+version: 1
+requires_approval: false
+dry_run_enabled: true
+rollback_enabled: false
+timeout_seconds: 120
+
+parameters:
+  cluster:
+    type: string
+    required: true
+    description: Redis cluster name or endpoint
+  pattern:
+    type: string
+    required: true
+    default: "*"
+    description: Key pattern to match (e.g., "session:*", "cache:users:*")
+  batch_size:
+    type: integer
+    required: false
+    default: 1000
+    description: Number of keys to delete per batch
+
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "0 3 * * 0"  # Weekly at 3 AM on Sunday
+
+prechecks:
+  - name: verify_redis_connection
+    command: redis-cli -h {{ cluster }} ping
+    expected_output: "PONG"
+
+  - name: count_matching_keys
+    command: |
+      redis-cli -h {{ cluster }} --scan --pattern "{{ pattern }}" | wc -l
+    save_output: key_count
+
+steps:
+  - name: backup_key_list
+    description: Save list of keys that will be deleted
+    command: |
+      redis-cli -h {{ cluster }} --scan --pattern "{{ pattern }}" > /tmp/redis_keys_to_delete.txt
+      echo "Keys to delete: $(wc -l < /tmp/redis_keys_to_delete.txt)"
+
+  - name: delete_keys
+    description: Delete matching keys in batches
+    command: |
+      redis-cli -h {{ cluster }} --scan --pattern "{{ pattern }}" | \
+        xargs -L {{ batch_size }} redis-cli -h {{ cluster }} DEL
+    timeout: 90
+
+  - name: verify_deletion
+    description: Verify keys were deleted
+    command: |
+      remaining=$(redis-cli -h {{ cluster }} --scan --pattern "{{ pattern }}" | wc -l)
+      echo "Remaining keys matching pattern: $remaining"
+
+postchecks:
+  - name: verify_redis_health
+    command: redis-cli -h {{ cluster }} info memory | grep used_memory_human
+    save_output: memory_after
+
+notifications:
+  on_success:
+    - channel: slack
+      message: "Cleared {{ key_count }} cache keys matching '{{ pattern }}' from {{ cluster }}"

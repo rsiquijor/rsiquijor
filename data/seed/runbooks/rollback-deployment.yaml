@@ -1,0 +1,124 @@
+---
+# Runbook: Rollback Deployment
+# Category: Remediation
+# Requires Approval: Yes
+
+name: rollback-deployment
+description: |
+  Rolls back a Kubernetes deployment to the previous revision.
+  Includes health checks to verify the rollback was successful.
+
+category: remediation
+version: 1
+requires_approval: true
+dry_run_enabled: true
+rollback_enabled: false  # Can't rollback a rollback
+timeout_seconds: 600
+
+parameters:
+  deployment:
+    type: string
+    required: true
+    description: Name of the deployment to rollback
+  namespace:
+    type: string
+    required: true
+    default: production
+    description: Kubernetes namespace
+  revision:
+    type: integer
+    required: false
+    description: Specific revision to rollback to (defaults to previous)
+  health_check_url:
+    type: string
+    required: false
+    description: URL to check after rollback
+
+triggers:
+  - type: incident
+    condition: "incident.severity in ['critical', 'high'] && incident.correlated_changes.length > 0"
+  - type: manual
+
+prechecks:
+  - name: verify_deployment_exists
+    command: kubectl get deployment {{ deployment }} -n {{ namespace }}
+    expected_exit_code: 0
+
+  - name: get_current_revision
+    command: |
+      kubectl rollout history deployment/{{ deployment }} -n {{ namespace }} | \
+        grep -E '^[0-9]+' | tail -1 | awk '{print $1}'
+    save_output: current_revision
+
+  - name: get_rollout_history
+    command: |
+      kubectl rollout history deployment/{{ deployment }} -n {{ namespace }}
+    save_output: rollout_history
+
+steps:
+  - name: capture_current_state
+    description: Capture current deployment state for audit
+    command: |
+      kubectl get deployment {{ deployment }} -n {{ namespace }} -o yaml
+    save_output: deployment_state_before
+
+  - name: initiate_rollback
+    description: Initiate the rollback
+    command: |
+      kubectl rollout undo deployment/{{ deployment }} -n {{ namespace }} \
+        {% if revision %}--to-revision={{ revision }}{% endif %}
+    timeout: 30
+
+  - name: wait_for_rollout
+    description: Wait for rollout to complete
+    command: |
+      kubectl rollout status deployment/{{ deployment }} -n {{ namespace }} --timeout=300s
+    timeout: 330
+
+  - name: verify_pods_running
+    description: Verify all pods are running
+    command: |
+      kubectl get pods -n {{ namespace }} -l app={{ deployment }} \
+        -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,READY:.status.containerStatuses[0].ready
+
+  - name: health_check
+    description: Perform health check if URL provided
+    condition: "{{ health_check_url }}"
+    command: |
+      for i in {1..5}; do
+        response=$(curl -s -o /dev/null -w "%{http_code}" "{{ health_check_url }}")
+        if [ "$response" = "200" ]; then
+          echo "Health check passed"
+          exit 0
+        fi
+        sleep 5
+      done
+      echo "Health check failed after 5 attempts"
+      exit 1
+    timeout: 60
+
+postchecks:
+  - name: verify_new_revision
+    command: |
+      kubectl rollout history deployment/{{ deployment }} -n {{ namespace }} | \
+        grep -E '^[0-9]+' | tail -1 | awk '{print $1}'
+    save_output: new_revision
+
+  - name: capture_final_state
+    command: |
+      kubectl get deployment {{ deployment }} -n {{ namespace }} \
+        -o jsonpath='{.spec.template.spec.containers[0].image}'
+    save_output: current_image
+
+notifications:
+  on_start:
+    - channel: slack
+      message: "Initiating rollback for deployment {{ deployment }} in {{ namespace }}"
+    - channel: pagerduty
+      message: "Deployment rollback started: {{ deployment }}"
+  on_success:
+    - channel: slack
+      message: "Successfully rolled back {{ deployment }} in {{ namespace }}"
+  on_failure:
+    - channel: pagerduty
+      message: "CRITICAL: Rollback failed for {{ deployment }} - immediate attention required"

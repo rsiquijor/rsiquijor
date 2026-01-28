@@ -1,0 +1,31 @@
+apiVersion: v2
+name: aiopsgpt
+description: AIOpsGPT - AI IT Operations Control Center
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - aiops
+  - observability
+  - incident-management
+  - automation
+  - llm
+home: https://github.com/aiopsgpt/aiopsgpt
+sources:
+  - https://github.com/aiopsgpt/aiopsgpt
+maintainers:
+  - name: AIOpsGPT Team
+    email: team@aiopsgpt.io
+dependencies:
+  - name: postgresql
+    version: "14.0.0"
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.enabled
+  - name: redis
+    version: "18.0.0"
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.enabled
+  - name: kafka
+    version: "26.0.0"
+    repository: https://charts.bitnami.com/bitnami
+    condition: kafka.enabled
